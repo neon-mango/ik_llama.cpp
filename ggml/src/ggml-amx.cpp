@@ -765,6 +765,42 @@ inline void pack_b_tile_bf16(int8_t * tile, const char * rows, int64_t w_stride,
     }
 }
 
+// Same tile image, but for a tensor whose values ARE already bf16.
+//
+// A GGML_TYPE_BF16 tensor is a dense image of 2-byte values: one k-block of a
+// weight row is 64 B = 16 four-byte groups, and each group already holds the
+// pair (w(n, 2j), w(n, 2j+1)) that pack_b_tile_bf16 above has to compute from
+// nibbles or int8 plus a scale. So nothing is decoded and no scale is baked
+// in - the only work left is the 16x16 u32 transpose, and the bytes written
+// are a permutation of the bytes read. That is the cheapest pack in this file
+// (16 loads + 16 stores), and it is memory-neutral if it is ever cached: a
+// packed slot for a bf16 tensor is 1024 B for the same 16 rows x 32 values
+// the tensor already stores as 1024 B, unlike Q4_0 prepack which doubles RAM.
+//
+// Loading the source straight into a tile is NOT possible here: tileloadd
+// takes memory rows as engine rows, and the engine wants the pair table
+// transposed relative to the tensor's row-major image. The transpose is the
+// irreducible part of the dense-bf16 path.
+inline void pack_b_tile_bf16_native(int8_t * tile, const char * rows, int64_t w_stride, int64_t ki, int nv) {
+    for (int c = 0; c < 2; ++c) {
+        for (int r = 0; r < 2; ++r) {
+            __m256i v[8], t[8];
+            for (int j = 0; j < 8; ++j) {
+                const int n = r * 8 + j;
+                // rows beyond nv are zero-filled, exactly as the quantized
+                // pack does, so a partial N block contributes zeros
+                v[j] = (n < nv)
+                    ? _mm256_loadu_si256((const __m256i *)(rows + n * w_stride + ki * 64 + c * 32))
+                    : _mm256_setzero_si256();
+            }
+            transpose_8x8_32bit(v, t);
+            for (int j = 0; j < 8; ++j) {
+                _mm256_storeu_si256((__m256i *)(tile + (c * 8 + j) * 64 + r * 32), t[j]);
+            }
+        }
+    }
+}
+
 // Stages mr rows of one k-block of the bf16 activation image into a padded
 // 16x64B tile (rows beyond mr zero). M-tails only, same story as
 // unpack_a_tail: garbage rows would pollute nonexistent outputs.
@@ -1064,10 +1100,42 @@ void amx_gemm_impl(int64_t M, int64_t N, int64_t KB,
 // packed B chunks and activation rows to the engine, then drain the four
 // finished tiles. The CPU only waits at the tilestored drain - everything
 // else (packing the next chunk, converting A once) overlaps the multiplies.
-template <typename WT>
+//
+// Three ways to get the 1024 bytes of a B tile, and the loop below is the
+// same for all three - only the source of those bytes changes:
+//
+//   NATIVE=false, REPACKED=false  - a quantized block type: dequantize 16
+//       weight rows into the u32 pair table, then transpose (pack_b_tile_bf16).
+//       The block scale is baked in because tdpbf16ps has no scale input.
+//   NATIVE=true,  REPACKED=false  - a dense GGML_TYPE_BF16 tensor: the values
+//       are already bf16, so the pack degenerates to the transpose alone
+//       (pack_b_tile_bf16_native).
+//   NATIVE=true,  REPACKED=true   - IQK's BF16_R16 image: no pack at all.
+//
+// The third case is the reason this kernel accepts bf16 tensors at all, and it
+// is an accident worth spelling out. IQK's repack_bf16 (iqk_quantize.cpp:7364)
+// writes, for every 16-row block of a weight matrix:
+//
+//     byte 4*k of chunk ib  =  bf16 pair (w(k, 2ib), w(k, 2ib+1))
+//
+// and a chunk is 32 bf16 = 64 B = exactly one tile row. So chunk ib IS engine
+// row ib, and the chunks ib = 16ki..16ki+15 are exactly the B tile of k-block
+// ki. Compare with quirk 12, which says the engine reads a B tile as "group n
+// of row k = pair (w(n, 2k), w(n, 2k+1))": rename IQK's (ib, k) to the
+// engine's (row, group) and the two sentences are the same sentence. The
+// repack ik_llama.cpp already pays for its AVX512BF16 kernel is byte-for-byte
+// the tile image this engine wants, so for a repacked tensor the inner loop is
+// pure tileload + tdpbf16ps with nothing between them - the only comparison
+// where the 284-vs-64 MAC/cycle difference can show up unmediated.
+//
+// Constraint: IQK only repacks tensors with ne[1] % 16 == 0
+// (iqk_repack_tensor returns early otherwise), so a BF16_R16 tensor always
+// has whole 16-row blocks and the partial-B-tile zero fill is unreachable on
+// that path. It stays for the dense case.
+template <typename WT, bool NATIVE, bool REPACKED>
 bool amx_gemm_bf16_impl(int64_t M, int64_t N, int64_t KB,
                         const char * w, int64_t w_stride,
-                        const char * a_q8, int64_t a_stride,
+                        const char * a, int64_t a_stride,
                         float * dst, int64_t ldc,
                         int64_t ith, int64_t nth) {
     amx_tile_config_init(/*bf16=*/true);
@@ -1076,12 +1144,22 @@ bool amx_gemm_bf16_impl(int64_t M, int64_t N, int64_t KB,
     unsigned amx_tok = 0;
 #endif
 
-    // One bf16 image of the activations per thread. Threads re-convert the
-    // whole matrix redundantly (there is no barrier inside this call) - at
-    // ~0.3 uop per value that is noise next to the GEMM itself.
-    char * abf = convert_a_bf16(buf, a_q8, a_stride, M, KB);
-    if (!abf) return false;
-    const int64_t arow = KB * 64;   // bf16 bytes per activation row = 2*K
+    // The activation image. For a bf16 tensor ggml.c has already converted the
+    // f32 activations to bf16 rows (BF16's vec_dot_type is BF16), so the
+    // caller's buffer IS the image and there is nothing to convert. For a
+    // quantized type the kernel owns its own bf16 image, built from the q8_0
+    // rows ggml hands us (the same quantization the int8 path and, within
+    // rounding, the IQK path consume - numerics stay comparable).
+    char * abf;
+    int64_t arow;
+    if constexpr (NATIVE) {
+        abf  = (char *) a;
+        arow = a_stride;
+    } else {
+        abf = convert_a_bf16(buf, a, a_stride, M, KB);
+        if (!abf) return false;
+        arow = KB * 64;   // bf16 bytes per activation row = 2*K
+    }
     const int64_t NB = (N + 2 * TILE_N - 1) / (2 * TILE_N);
     const int64_t n_my = (NB + nth - 1) / nth;
     const int64_t nb0 = std::min(n_my * ith, NB);
@@ -1109,16 +1187,35 @@ bool amx_gemm_bf16_impl(int64_t M, int64_t N, int64_t KB,
             AMX_TILE_ZERO(amx_tok, TMM7);
 
             for (int64_t ki = 0; ki < KB; ++ki) {
-                const int par = (int)(ki & 1);   // quirk 13 ping-pong
-                pack_b_tile_bf16<WT>(buf.b_tiles_bf16[par][0], w0, w_stride, ki, nv0);
-                if (nv1 > 0) {
-                    pack_b_tile_bf16<WT>(buf.b_tiles_bf16[par][1], w1, w_stride, ki, nv1);
+                [[maybe_unused]] const int par = (int)(ki & 1);   // quirk 13 ping-pong
+                const char * bt0;
+                const char * bt1;
+                if constexpr (REPACKED) {
+                    // Nothing to pack: chunks ib = 16ki..16ki+15 of the 16-row
+                    // block are exactly the B tile of k-block ki (layout note
+                    // above), so tileloadd points straight at the tensor.
+                    bt0 = w0 + ki * 1024;
+                    bt1 = w1 + ki * 1024;
                 } else {
-                    // a dead half must not leak data from earlier calls
-                    memset(buf.b_tiles_bf16[par][1], 0, 1024);
+                    for (int half = 0; half < 2; ++half) {
+                        const int   nv   = half ? nv1 : nv0;
+                        const char * rows = half ? w1 : w0;
+                        if (nv > 0) {
+                            if constexpr (NATIVE) {
+                                pack_b_tile_bf16_native(buf.b_tiles_bf16[par][half], rows, w_stride, ki, nv);
+                            } else {
+                                pack_b_tile_bf16<WT>(buf.b_tiles_bf16[par][half], rows, w_stride, ki, nv);
+                            }
+                        } else {
+                            // a dead half must not leak data from earlier calls
+                            memset(buf.b_tiles_bf16[par][half], 0, 1024);
+                        }
+                    }
+                    bt0 = (const char *) buf.b_tiles_bf16[par][0];
+                    bt1 = (const char *) buf.b_tiles_bf16[par][1];
                 }
-                AMX_TILE_LOADD(amx_tok, TMM0, buf.b_tiles_bf16[par][0], 64);
-                AMX_TILE_LOADD(amx_tok, TMM1, buf.b_tiles_bf16[par][1], 64);
+                AMX_TILE_LOADD(amx_tok, TMM0, bt0, 64);
+                AMX_TILE_LOADD(amx_tok, TMM1, bt1, 64);
 
                 // A tiles come straight from the bf16 image (dense rows, row
                 // step arow - a multiple of 32, so not even the readback
@@ -1576,11 +1673,26 @@ int amx_diag_impl() {
         bool ok;
         int bad6 = 0;
 
+        // The load row step and the store row step are independent, so the
+        // expectation has to be built with the LOAD step: a contiguous
+        // expectation (exp + r*colsb) is only right when step == colsb.
+        // Comparing against pat + offset made every step != colsb fail - on the
+        // old server and on cloud-88914 alike - and that was read as a hardware
+        // anomaly (quirks.md 5). Row-by-row against exp + r*load_step passes for
+        // every step.
+        auto cmp = [&](const uint8_t * got, const uint8_t * exp, int rows, int colsb,
+                       int load_step, int store_step) {
+            for (int r = 0; r < rows; ++r)
+                for (int c = 0; c < colsb; ++c)
+                    if (got[(size_t)r * store_step + c] != exp[(size_t)r * load_step + c]) return false;
+            return true;
+        };
+
         // (a) solo tmm2 base a+2 row step 34
         memset(s2, 0, sizeof(s2));
         AMX_TILE_LOADD(tok, TMM2, a + 2, 34);
         AMX_TILE_STORED(tok, TMM2, s2, 32);
-        ok = memcmp(s2, e2, 16 * 32) == 0;
+        ok = cmp(s2, e2, 16, 32, 34, 32);
         printf("diag: 8a solo tmm2 base+2 stride34: %s\n", ok ? "OK" : "FAIL");
         if (!ok) { printf("diag:   got:"); for (int i = 0; i < 32; ++i) printf(" %02x", s2[i]);
                    printf("\n       exp:"); for (int i = 0; i < 32; ++i) printf(" %02x", e2[i]); printf("\n"); bad6 = 1; }
@@ -1589,7 +1701,7 @@ int amx_diag_impl() {
         memset(s2, 0, sizeof(s2));
         AMX_TILE_LOADD(tok, TMM2, a + 32, 34);
         AMX_TILE_STORED(tok, TMM2, s2, 32);
-        ok = memcmp(s2, e32, 16 * 32) == 0;
+        ok = cmp(s2, e32, 16, 32, 34, 32);
         printf("diag: 8b solo tmm2 base+32 stride34: %s\n", ok ? "OK" : "FAIL");
         if (!ok) { printf("diag:   got:"); for (int i = 0; i < 32; ++i) printf(" %02x", s2[i]);
                    printf("\n       exp:"); for (int i = 0; i < 32; ++i) printf(" %02x", e32[i]); printf("\n"); bad6 = 1; }
@@ -1598,7 +1710,7 @@ int amx_diag_impl() {
         memset(s2, 0, sizeof(s2));
         AMX_TILE_LOADD(tok, TMM2, a + 2, 68);
         AMX_TILE_STORED(tok, TMM2, s2, 32);
-        ok = memcmp(s2, e2, 16 * 32) == 0;
+        ok = cmp(s2, e2, 16, 32, 68, 32);
         printf("diag: 8c solo tmm2 base+2 stride68: %s\n", ok ? "OK" : "FAIL");
         if (!ok) bad6 = 1;
 
@@ -1609,7 +1721,7 @@ int amx_diag_impl() {
         AMX_TILE_LOADD(tok, TMM3, a + 2, 34);
         AMX_TILE_STORED(tok, TMM2, s2, 32);
         AMX_TILE_STORED(tok, TMM3, s3, 32);
-        ok = memcmp(s2, e2, 16 * 32) == 0 && memcmp(s3, e2, 16 * 32) == 0;
+        ok = cmp(s2, e2, 16, 32, 34, 32) && cmp(s3, e2, 16, 32, 34, 32);
         printf("diag: 8d pair tmm2+tmm3 stride34: %s\n", ok ? "OK" : "FAIL");
         if (!ok) bad6 = 1;
 
@@ -1620,7 +1732,7 @@ int amx_diag_impl() {
         AMX_TILE_STORED(tok, TMM2, s2, 32);
         AMX_TILE_LOADD(tok, TMM3, a + 2, 34);
         AMX_TILE_STORED(tok, TMM3, s3, 32);
-        ok = memcmp(s2, e2, 16 * 32) == 0 && memcmp(s3, e2, 16 * 32) == 0;
+        ok = cmp(s2, e2, 16, 32, 34, 32) && cmp(s3, e2, 16, 32, 34, 32);
         printf("diag: 8e interleaved tmm2/tmm3 stride34: %s\n", ok ? "OK" : "FAIL");
         if (!ok) bad6 = 1;
 
@@ -1636,7 +1748,7 @@ int amx_diag_impl() {
         AMX_TILE_STORED(tok, TMM0, s0, 64);
         AMX_TILE_STORED(tok, TMM2, s2, 32);
         AMX_TILE_STORED(tok, TMM3, s3, 32);
-        ok = memcmp(s0, pat, 8 * 64) == 0 && memcmp(s2, pat, 16 * 32) == 0 && memcmp(s3, pat + 512, 16 * 32) == 0;
+        ok = cmp(s0, pat, 8, 64, 64, 64) && cmp(s2, pat, 16, 32, 32, 32) && cmp(s3, pat + 512, 16, 32, 32, 32);
         printf("diag: 8f quad aligned stride64/32: %s\n", ok ? "OK" : "FAIL");
         if (!ok) bad6 = 1;
 
@@ -1726,6 +1838,11 @@ bool amx_use_int8() {
     return g_amx_int8 != 0;
 }
 
+// Marker type for the native-bf16 instantiations of the bf16 kernel: there is
+// no GGUF block structure to decode, the source rows ARE bf16 values, so the
+// template parameter is a placeholder and never used.
+struct bf16_values {};
+
 bool amx_run_gemm(int type, int64_t M, int64_t N, int64_t KB,
                   const void * W, int64_t w_stride,
                   const void * A, int64_t a_stride,
@@ -1733,7 +1850,7 @@ bool amx_run_gemm(int type, int64_t M, int64_t N, int64_t KB,
     if (type == GGML_TYPE_Q4_0) {
         if (amx_use_int8()) {
             amx_gemm_impl<block_q4_0>(M, N, KB, (const char *)W, w_stride, (const char *)A, a_stride, dst, ldc, ith, nth);
-        } else if (!amx_gemm_bf16_impl<block_q4_0>(M, N, KB, (const char *)W, w_stride, (const char *)A, a_stride, dst, ldc, ith, nth)) {
+        } else if (!amx_gemm_bf16_impl<block_q4_0, false, false>(M, N, KB, (const char *)W, w_stride, (const char *)A, a_stride, dst, ldc, ith, nth)) {
             return false;
         }
         return true;
@@ -1741,8 +1858,26 @@ bool amx_run_gemm(int type, int64_t M, int64_t N, int64_t KB,
     if (type == GGML_TYPE_Q8_0) {
         if (amx_use_int8()) {
             amx_gemm_impl<block_q8_0>(M, N, KB, (const char *)W, w_stride, (const char *)A, a_stride, dst, ldc, ith, nth);
-        } else if (!amx_gemm_bf16_impl<block_q8_0>(M, N, KB, (const char *)W, w_stride, (const char *)A, a_stride, dst, ldc, ith, nth)) {
+        } else if (!amx_gemm_bf16_impl<block_q8_0, false, false>(M, N, KB, (const char *)W, w_stride, (const char *)A, a_stride, dst, ldc, ith, nth)) {
             return false;
+        }
+        return true;
+    }
+    // Native bf16 tensors. No block structure, no scale to bake in, so the
+    // int8 kernel is not an option at all here: tdpbf16ps is the only path,
+    // and it must actually execute (quirk 11 - some KVM guests advertise the
+    // amx_bf16 CPUID flag without wiring the instruction).
+    if (type == GGML_TYPE_BF16 || type == GGML_TYPE_BF16_R16) {
+        if (!amx_bf16_executes()) return false;
+        // A repacked tensor is consumed straight from memory, which only works
+        // for whole 16-row blocks. IQK guarantees this (iqk_repack_tensor skips
+        // tensors with ne[1] % 16), but a partial tile cannot be read from the
+        // tensor, so check instead of trusting.
+        if (type == GGML_TYPE_BF16_R16) {
+            if ((N % TILE_N) != 0) return false;
+            amx_gemm_bf16_impl<bf16_values, true, true>(M, N, KB, (const char *)W, w_stride, (const char *)A, a_stride, dst, ldc, ith, nth);
+        } else {
+            amx_gemm_bf16_impl<bf16_values, true, false>(M, N, KB, (const char *)W, w_stride, (const char *)A, a_stride, dst, ldc, ith, nth);
         }
         return true;
     }
@@ -1833,7 +1968,8 @@ extern "C" bool ggml_amx_mul_mat_4d(int typeA,
         const void * B, long strideB,
         float * C, long stride_C, int ith, int nth) {
     if (!ggml_amx_available()) return false;
-    if (typeA != GGML_TYPE_Q4_0 && typeA != GGML_TYPE_Q8_0) return false;
+    if (typeA != GGML_TYPE_Q4_0 && typeA != GGML_TYPE_Q8_0 &&
+        typeA != GGML_TYPE_BF16 && typeA != GGML_TYPE_BF16_R16) return false;
     if (Nx < 1 || Ny < 1 || ne00 <= 0 || (ne00 % TILE_K) != 0) return false;
     if (ne12 < ne02 || ne13 < ne03) return false;
 

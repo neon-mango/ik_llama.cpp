@@ -47,6 +47,10 @@ GGML_API int  ggml_amx_has_bf16(void);
 //   W: N rows of quantized weights, w_stride = bytes between rows
 //   A: M rows of block_q8_0, a_stride = bytes between rows
 //   dst: M x N floats, ldc = floats between rows
+// For a native bf16 tensor (GGML_TYPE_BF16 / GGML_TYPE_BF16_R16) both W and A
+// are plain bf16 rows of 2*K bytes: there is no block to decode and no scale
+// to bake in. BF16_R16 means IQK's repack image, which is byte-for-byte the
+// B-tile layout the engine reads - see the layout note in ggml-amx.cpp.
 GGML_API bool ggml_amx_gemm(int type,
                             int64_t M, int64_t N, int64_t KB,
                             const void * W, int64_t w_stride,

@@ -29,7 +29,11 @@ struct shape_t {
 
 float fp16_to_fp32(uint16_t h) {
     ggml_fp16_t x = h;
-    return ggml_compute_fp16_to_fp32(x);
+    // GGML_FP16_TO_FP32 (the macro), not ggml_compute_fp16_to_fp32: the
+    // function exists only in the NEON/POWER9 branches of ggml-impl.h, or on
+    // x86 WITHOUT F16C. With -march=native on a modern Xeon F16C is enabled,
+    // the function is not defined, and this test does not compile.
+    return GGML_FP16_TO_FP32(x);
 }
 
 // round-to-nearest-even float -> bf16 (back to float). Mirrors what the
@@ -40,6 +44,23 @@ float fp32_via_bf16(float f) {
     memcpy(&u, &f, 4);
     u += 0x7fff + ((u >> 16) & 1);
     u &= 0xffff0000u;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+// bf16 as stored bits: RNE float -> bf16, and the stored bits back to float.
+// The native-bf16 reference below works on the stored bits, so it checks the
+// kernel and not the rounding.
+uint16_t bf16_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    u += 0x7fff + ((u >> 16) & 1);
+    return (uint16_t)(u >> 16);
+}
+
+float bf16_bits_to_f32(uint16_t h) {
+    uint32_t u = ((uint32_t)h) << 16;
+    float f;
     memcpy(&f, &u, 4);
     return f;
 }
@@ -180,6 +201,109 @@ bool check_one(int type, int64_t M, int64_t N, int64_t K, int nth, std::mt19937 
     return 0;
 }
 
+// Quirk 14 allowance, factored out so the native-bf16 test can use it too:
+// tdpbf16ps occasionally returns a slightly wrong product on this VM (a handful
+// of cells per 262144 at K=512, deterministic per data), so a few outliers are
+// accepted for bf16 while ANY outlier fails int8.
+int compare_bf16(const float * got, const double * ref, int64_t M, int64_t N, int64_t K,
+                 double tol, int64_t max_out, const char * label) {
+    double max_err = 0.0, max_rel = 0.0;
+    int64_t outliers = 0;
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t n = 0; n < N; ++n) {
+            const double err = std::fabs(got[m * N + n] - ref[m * N + n]);
+            max_err = std::max(max_err, err);
+            max_rel = std::max(max_rel, err / std::max(1.0, std::fabs(ref[m * N + n])));
+            if (!(err <= tol * std::max(1.0, std::fabs(ref[m * N + n])))) {
+                if (++outliers > max_out) {
+                    fprintf(stderr, "FAIL %s M=%lld N=%lld K=%lld at [%lld,%lld]: got %f ref %f (outliers %lld > %lld)\n",
+                            label, (long long)M, (long long)N, (long long)K,
+                            (long long)m, (long long)n, got[m * N + n], ref[m * N + n],
+                            (long long)outliers, (long long)max_out);
+                    return 1;
+                }
+            }
+        }
+    }
+    printf("PASS %s M=%-4lld N=%-4lld K=%-4lld  max_err=%.3g max_rel=%.3g\n",
+           label, (long long)M, (long long)N, (long long)K, max_err, max_rel);
+    return 0;
+}
+
+// Native bf16 tensors: no block structure, no scale, so the reference is the
+// exact sum of bf16 products. Two ways of feeding the same data are checked
+// against that reference:
+//   - the dense image (the kernel transposes each 16x16 u32 block);
+//   - IQK's BF16_R16 image, built here from IQK's own index formula
+//     (repack_bf16, iqk_quantize.cpp:7364), which the kernel must consume
+//     WITHOUT packing.
+// The formula below is written independently of the kernel, so if both paths
+// agree with the reference AND with each other bit-for-bit, the layout identity
+// claimed in ggml-amx.cpp is a measurement rather than an argument.
+int check_bf16_native(int64_t M, int64_t N, int64_t K, int nth, std::mt19937 & rng, double tol) {
+    const int64_t KB = K / 32;
+    std::normal_distribution<float> dist(0.f, 1.f);
+
+    std::vector<uint16_t> W((size_t)N * K);   // dense bf16 weights, N rows x K
+    std::vector<uint16_t> A((size_t)M * K);   // dense bf16 activations
+    for (auto & v : W) v = bf16_bits(dist(rng));
+    for (auto & v : A) v = bf16_bits(dist(rng));
+
+    std::vector<double> ref((size_t)M * N, 0.0);
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t n = 0; n < N; ++n) {
+            double s = 0.0;
+            for (int64_t k = 0; k < K; ++k) {
+                s += (double)bf16_bits_to_f32(W[(size_t)n * K + k]) *
+                     (double)bf16_bits_to_f32(A[(size_t)m * K + k]);
+            }
+            ref[(size_t)m * N + n] = s;
+        }
+    }
+
+    const int64_t max_out = std::max<int64_t>(1, (M * N) / 100000);
+    std::vector<float> d1((size_t)M * N), d2((size_t)M * N);
+    memset(d1.data(), 0xff, d1.size() * sizeof(float));   // NaN: catches missing overwrite
+
+    run_gemm(GGML_TYPE_BF16, M, N, KB, W.data(), 2 * K, A.data(), 2 * K, d1.data(), N, nth);
+    int rc = compare_bf16(d1.data(), ref.data(), M, N, K, tol, max_out, "BF16 dense  ");
+    if (rc) return rc;
+
+    if (N % 16 != 0) return 0;   // IQK never repacks such a tensor (ne[1] % 16)
+
+    // IQK's repack: byte 4*k of chunk ib of each 16-row block holds the bf16
+    // pair (w(k, 2ib), w(k, 2ib+1)), and a chunk is one tile row (64 B).
+    std::vector<uint16_t> R((size_t)N * K, 0);
+    for (int64_t blk = 0; blk < N / 16; ++blk) {
+        for (int64_t ib = 0; ib < 16 * KB; ++ib) {
+            for (int k = 0; k < 16; ++k) {
+                const uint16_t * src = &W[(blk * 16 + k) * K + 2 * ib];
+                uint16_t * out = &R[blk * 16 * K + 32 * ib + 2 * k];
+                out[0] = src[0];
+                out[1] = src[1];
+            }
+        }
+    }
+
+    memset(d2.data(), 0xff, d2.size() * sizeof(float));
+    run_gemm(GGML_TYPE_BF16_R16, M, N, KB, R.data(), 2 * K, A.data(), 2 * K, d2.data(), N, nth);
+    rc = compare_bf16(d2.data(), ref.data(), M, N, K, tol, max_out, "BF16 repacked");
+    if (rc) return rc;
+
+    // Both paths hand the engine the same bytes, so the results must be
+    // bit-identical - a stronger statement than "both within tolerance".
+    for (int64_t i = 0; i < M * N; ++i) {
+        if (d1[i] != d2[i]) {
+            fprintf(stderr, "FAIL BF16 dense vs repacked at [%lld,%lld]: %f vs %f\n",
+                    (long long)(i / N), (long long)(i % N), d1[i], d2[i]);
+            return 1;
+        }
+    }
+    printf("PASS BF16 dense == repacked (bit-identical) M=%lld N=%lld K=%lld\n",
+           (long long)M, (long long)N, (long long)K);
+    return 0;
+}
+
 int run_correctness() {
     if (!ggml_amx_available()) {
         printf("AMX is not available on this machine/build, nothing to test\n");
@@ -235,6 +359,19 @@ int run_correctness() {
         }
         ggml_amx_set_prepack(0);
     }
+    // Native bf16 tensors: no block structure to decode, so the reference is
+    // the exact sum of bf16 products. Both B sources (dense image, IQK repack)
+    // must agree with it and with each other.
+    if (has_bf16) {
+        printf("== correctness: native bf16 tensors (GGML_TYPE_BF16 / BF16_R16) ==\n");
+        for (const auto & s : shapes) {
+            rc |= check_bf16_native(s.m, s.n, s.k, 1, rng, 0.15);
+        }
+        const shape_t b16_mt[] = {{9, 17, 32}, {31, 47, 96}, {64, 100, 128}, {512, 512, 512}};
+        for (const auto & s : b16_mt) {
+            rc |= check_bf16_native(s.m, s.n, s.k, 4, rng, 0.15);
+        }
+    }
     if (rc == 0) printf("all AMX GEMM correctness tests passed\n");
     return rc;
 }
@@ -275,6 +412,45 @@ void bench_one(int type, int64_t M, int64_t N, int64_t K, int nth, std::mt19937 
            (long long)M, (long long)N, (long long)K, nth, dt * 1e3, gops);
 }
 
+// The same bf16 data through the two B sources: the dense image (a transpose on
+// every call) and IQK's repack image (no pack at all). The gap between these
+// two numbers IS the service cost the kernel carries, measured on an otherwise
+// identical multiply - which is the whole 24%-vs-88% saturation argument.
+void bench_bf16_native(int64_t M, int64_t N, int64_t K, int nth, std::mt19937 & rng) {
+    const int64_t KB = K / 32;
+    std::normal_distribution<float> dist(0.f, 1.f);
+    std::vector<uint16_t> W((size_t)N * K), A((size_t)M * K), R((size_t)N * K, 0);
+    for (auto & v : W) v = bf16_bits(dist(rng));
+    for (auto & v : A) v = bf16_bits(dist(rng));
+    for (int64_t blk = 0; blk < N / 16; ++blk) {
+        for (int64_t ib = 0; ib < 16 * KB; ++ib) {
+            for (int k = 0; k < 16; ++k) {
+                const uint16_t * src = &W[(blk * 16 + k) * K + 2 * ib];
+                uint16_t * out = &R[blk * 16 * K + 32 * ib + 2 * k];
+                out[0] = src[0];
+                out[1] = src[1];
+            }
+        }
+    }
+    std::vector<float> dst((size_t)M * N);
+    const int reps = 3;
+    for (int pass = 0; pass < 2; ++pass) {
+        const int    type = pass ? GGML_TYPE_BF16_R16 : GGML_TYPE_BF16;
+        const void * w    = pass ? (const void *)R.data() : (const void *)W.data();
+        run_gemm(type, M, N, KB, w, 2 * K, A.data(), 2 * K, dst.data(), N, nth);   // warmup
+        auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < reps; ++r) {
+            run_gemm(type, M, N, KB, w, 2 * K, A.data(), 2 * K, dst.data(), N, nth);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        const double dt = std::chrono::duration<double>(t1 - t0).count() / reps;
+        printf("BENCH %-14s M=%-5lld N=%-5lld K=%-5lld nth=%-3d  %8.2f ms  %8.1f GOPS\n",
+               pass ? "BF16 repacked" : "BF16 dense",
+               (long long)M, (long long)N, (long long)K, nth, dt * 1e3,
+               2.0 * (double)M * N * K / dt / 1e9);
+    }
+}
+
 int run_bench() {
     if (!ggml_amx_available()) {
         printf("AMX is not available on this machine/build, nothing to bench\n");
@@ -305,6 +481,22 @@ int run_bench() {
             bench_one(GGML_TYPE_Q4_0, 2048, 4096, 4096, nth, rng, false);
             ggml_amx_set_prepack(0);
         }
+    }
+    if (has_bf16) {
+        printf("-- native bf16 tensors (dense vs IQK repack image) --\n");
+        bench_bf16_native(512, 4096, 4096, nth, rng);
+        bench_bf16_native(2048, 4096, 4096, nth, rng);
+        // The shapes above are best case: a long K-loop amortizes the drain
+        // (4 tile stores per window). Real Qwen3-1.7B tensors have K = 2048,
+        // so the K-loop per window is half as long and the drain share doubles.
+        // These are the shapes an end-to-end run actually sees, and they decide
+        // whether the kernel-level win can show up in a model at all.
+        printf("-- real model shapes (Qwen3-1.7B: hidden 2048, intermediate 6400) --\n");
+        bench_bf16_native(512, 2048, 2048, nth, rng);   // q_proj / o_proj
+        bench_bf16_native(512, 1024, 2048, nth, rng);   // k_proj, v_proj (8 kv heads)
+        bench_bf16_native(512, 6400, 2048, nth, rng);   // gate/up
+        bench_bf16_native(512, 2048, 6400, nth, rng);   // down_proj
+        bench_bf16_native(1,   2048, 2048, nth, rng);   // token generation (memory-bound)
     }
     return 0;
 }

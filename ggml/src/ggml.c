@@ -18017,7 +18017,8 @@ static int ggml_compute_forward_mul_mat(
     const bool use_amx = src1->type == GGML_TYPE_F32 &&
         dst->type == GGML_TYPE_F32 && ne11 >= 8 && ne00 >= 32 && (ne00 % 32) == 0 &&
         ne12 == ne02 && ne13 == ne03 &&
-        (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0) &&
+        (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 ||
+         type == GGML_TYPE_BF16 || type == GGML_TYPE_BF16_R16) &&
         ggml_amx_available();
 
 #if GGML_USE_IQK_MULMAT
@@ -18053,8 +18054,13 @@ static int ggml_compute_forward_mul_mat(
 #endif
         }
         else {
-            // the AMX kernels consume plain q8_0 rows
-            ggml_from_float_t const from_float_q80 = use_amx ?
+            // The AMX kernels consume plain q8_0 rows for quantized weights.
+            // For a bf16 tensor there is nothing to quantize - the engine reads
+            // bf16 values, so the activation rows must be bf16 too, which is
+            // exactly what type_traits[BF16].from_float produces. Numerics stay
+            // comparable with the IQK path, which converts the same f32
+            // activations to the same bf16 rows.
+            ggml_from_float_t const from_float_amx = use_amx && (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0) ?
                 type_traits[GGML_TYPE_Q8_0].from_float : from_float;
 
             for (int64_t i13 = 0; i13 < ne13; ++i13) {
@@ -18071,7 +18077,7 @@ static int ggml_compute_forward_mul_mat(
                     }
 #endif
                     for (int64_t i11 = i11_processed + ith; i11 < ne11; i11 += nth) {
-                        from_float_q80((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
+                        from_float_amx((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
                                 (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
                                 ne10);
                     }
@@ -18091,7 +18097,9 @@ static int ggml_compute_forward_mul_mat(
     const void * wdata    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
 
     if (use_amx) {
-        const size_t nbw1 = ggml_row_size(GGML_TYPE_Q8_0, ne10);
+        // q8_0 rows for quantized weights; for a bf16 tensor vec_dot_type is
+        // BF16, so this is the plain 2*K-byte bf16 row the kernel reads as-is
+        const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
         if (ggml_amx_mul_mat_4d(type,
                     ne01, ne11, ne00,
                     ne02, ne03, ne12, ne13, nb02, nb03,
