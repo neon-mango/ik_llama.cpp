@@ -1,0 +1,45 @@
+#!/bin/bash
+# M-sweep: the roofline of the tile kernel.
+#
+# M is the number of rows ggml_mul_mat receives. Weights are read once per ubatch,
+# so bytes per token = model size / M. Small M is memory-bound (both paths are
+# limited by DRAM), large M is compute-bound (the tile kernel is limited by its own
+# throughput). The sweep shows where the transition is and what each path does on
+# both sides.
+#
+# No measurement patch is involved: plain llama-bench, the same tensors in both runs,
+# only GGML_AMX_DISABLE differs. That is the condition for the numbers being citable.
+#
+# Set MODEL to a GGUF path and BUILD to the cmake build directory.
+
+set -o pipefail
+
+BUILD=${BUILD:-build}
+MODEL=${MODEL:?set MODEL to a GGUF path}
+LOG=${LOG:-/tmp/m-sweep.log}
+THREADS=${THREADS:-1}
+REPS=${REPS:-3}
+
+# Record the source state before measuring. If the routing condition was changed in
+# the working tree, the numbers below are not comparable with a run from HEAD.
+grep -c "ne11 >= 8" ggml/src/ggml.c >> "$LOG"
+
+cmake --build "$BUILD" --target llama-bench -j "$(nproc)" > /tmp/m-sweep-build.log 2>&1
+echo "build exit=$?" >> "$LOG"
+
+for ub in 1 2 4 8 16 32 64 128 256 512 1024 2048; do
+    # One full ubatch as the prompt, so every matmul call gets exactly M = ub rows.
+    amx=$(env -u GGML_AMX_DISABLE ./bin/llama-bench -m "$MODEL" -p $ub -n 1 -t $THREADS -r $REPS -mmp 0 -rtr 1 -b $ub -ub $ub 2>/dev/null | grep pp | tail -1)
+    iqk=$(GGML_AMX_DISABLE=1 ./bin/llama-bench -m "$MODEL" -p $ub -n 1 -t $THREADS -r $REPS -mmp 0 -rtr 1 -b $ub -ub $ub 2>/dev/null | grep pp | tail -1)
+    echo "M=$ub | AMX: $amx" >> "$LOG"
+    echo "M=$ub | IQK: $iqk" >> "$LOG"
+done
+
+# Decode: llama-bench has no --parallel, so TG always gives M = 1 and the routing
+# condition can never be satisfied. Recorded to show the memory-bound end.
+echo "=== decode, M=1 ===" >> "$LOG"
+env -u GGML_AMX_DISABLE ./bin/llama-bench -m "$MODEL" -p 1 -n 128 -t $THREADS -r $REPS -mmp 0 -rtr 1 2>/dev/null | tail -1 >> "$LOG"
+GGML_AMX_DISABLE=1 ./bin/llama-bench -m "$MODEL" -p 1 -n 128 -t $THREADS -r $REPS -mmp 0 -rtr 1 2>/dev/null | tail -1 >> "$LOG"
+
+echo "DONE" >> "$LOG"
+cat "$LOG"

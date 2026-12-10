@@ -820,7 +820,9 @@ inline void unpack_a_tail_bf16(int8_t * tile, const char * a_rows, int64_t a_str
 // hands us q8_0 rows (the same quantization the int8 path and, within
 // rounding, the IQK path consume), so numerics stay comparable between
 // kernels at zero extra plumbing.
-inline char * convert_a_bf16(amx_buffers_t & buf, const char * a_q8, int64_t a_stride, int64_t M, int64_t KB) {
+// Returns const because the caller only reads the image: tileloadd takes a const
+// base pointer, so the bf16 activation block is never written through this pointer.
+inline const char * convert_a_bf16(amx_buffers_t & buf, const char * a_q8, int64_t a_stride, int64_t M, int64_t KB) {
     const size_t need = (size_t)M * KB * 64;   // 32 bf16 (64 B) per block
     if (buf.a_bf16_cap < need) {
         buf.a_bf16.reset(new (std::nothrow) char[need]);
@@ -1150,10 +1152,10 @@ bool amx_gemm_bf16_impl(int64_t M, int64_t N, int64_t KB,
     // quantized type the kernel owns its own bf16 image, built from the q8_0
     // rows ggml hands us (the same quantization the int8 path and, within
     // rounding, the IQK path consume - numerics stay comparable).
-    char * abf;
+    const char * abf;
     int64_t arow;
     if constexpr (NATIVE) {
-        abf  = (char *) a;
+        abf  = a;
         arow = a_stride;
     } else {
         abf = convert_a_bf16(buf, a, a_stride, M, KB);
@@ -1770,17 +1772,52 @@ int amx_diag_impl() {
 // Probe recipe: request XTILEDATA (amx_probe_cpu), load the minimal legal
 // bf16 shape set, then zero/load/multiply/store on zero-filled buffers
 // under a temporary SIGILL handler. sigsetjmp/siglongjmp jumps out of the
-// handler if the CPU says no. The verdict is a hardware/VM property, so a
-// process-global cached int is fine; concurrent probes compute the same
-// answer.
-static sigjmp_buf g_bf16_probe_jmp;
-extern "C" void amx_bf16_sigill(int) { siglongjmp(g_bf16_probe_jmp, 1); }
+// handler if the CPU says no. The verdict is a hardware/VM property, so it is
+// cached - but the cache has to be ONE-SHOT. A plain "static int cached" with a
+// placeholder write is not: a second thread can read the placeholder before the
+// first thread finished probing and get a different answer, and that is enough to
+// hang the whole program (see the comment on amx_bf16_executes below, and
+// quirks.md section 25).
+// thread_local, not process-global: the handler longjmps back to the probe that
+// installed the handler, so the buffer must belong to the thread doing the probe.
+// With a single shared buffer a SIGILL raised by one thread's probe longjmps into
+// another thread's frame.
+static thread_local sigjmp_buf g_bf16_probe_jmp;
+// noreturn: the handler only siglongjmps back to the probe, it never comes back
+// through the normal path, and GCC warns about the missing attribute.
+extern "C" __attribute__((noreturn)) void amx_bf16_sigill(int) { siglongjmp(g_bf16_probe_jmp, 1); }
 
 bool amx_bf16_executes() {
-    static int cached = -1;
-    if (cached >= 0) return cached != 0;
-    cached = 0;
-    if (!amx_probe_cpu()) return false;
+    // One-shot cache. The old code wrote `cached = 0` BEFORE running the probe, so a
+    // second thread could read that placeholder and answer "no" while the first
+    // thread was still probing and would answer "yes". Two threads then take
+    // different branches in ggml_compute_forward_mul_mat, and that deadlocks: the IQK
+    // branch fuses the following mul_mat nodes (it advances node_n), the AMX branch
+    // returns node_n unchanged, so the two threads execute a different number of
+    // ggml_barrier() calls. The one that made fewer calls leaves the node loop and
+    // waits at the implicit barrier at the end of the OpenMP region, the other one
+    // waits forever for an arrival that never comes. Reproduced on this VM at -t 2
+    // (gdb backtrace + per-thread decision log, 2026-12-06; quirks.md section 25).
+    static std::atomic<int> cached{-1};
+    static std::mutex probe_mu;
+
+    int c = cached.load(std::memory_order_acquire);
+    if (c >= 0) return c != 0;
+
+    // One thread probes, the others wait and read the same verdict. The sigaction
+    // below is process-global, so serializing the probe also makes the handler safe.
+    std::lock_guard<std::mutex> lock(probe_mu);
+    c = cached.load(std::memory_order_relaxed);
+    if (c >= 0) return c != 0;
+
+    // Linux keeps the XTILEDATA permission per thread group, so a single probe covers
+    // the whole process - that is what makes a one-shot cache work for worker threads
+    // that never call amx_probe_cpu() themselves (test-amx-gemm does exactly this:
+    // probe in main, then nth = 4, and it stays green).
+    if (!amx_probe_cpu()) {
+        cached.store(0, std::memory_order_release);
+        return false;
+    }
 
     // quirk 12 shapes: 16x64B sources (K = 32 bf16). The documented
     // 16x32B combination #UDs on this machine even with XTILEDATA
@@ -1798,7 +1835,10 @@ bool amx_bf16_executes() {
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = amx_bf16_sigill;
     sigaction(SIGILL, &sa, &old);
-    bool ok = false;
+    // volatile because the SIGILL handler longjmps back to sigsetjmp: a plain local
+    // written between the setjmp and the longjmp may be kept in a register and read
+    // back with a stale value after the jump (-Wclobbered).
+    volatile bool ok = false;
     if (sigsetjmp(g_bf16_probe_jmp, 1) == 0) {
 #if defined(__GNUC__) && !defined(__clang__)
         unsigned tok = 0;
@@ -1819,7 +1859,7 @@ bool amx_bf16_executes() {
         ok = true;
     }
     sigaction(SIGILL, &old, nullptr);
-    cached = ok ? 1 : 0;
+    cached.store(ok ? 1 : 0, std::memory_order_release);
     return ok;
 }
 
@@ -1896,11 +1936,21 @@ int amx_diag_impl() { return -1; }
 }  // namespace
 
 extern "C" bool ggml_amx_available(void) {
+    // One-shot. Two threads must not be able to compute the verdict independently:
+    // amx_probe_cpu() can answer differently per thread (the XTILEDATA permission
+    // request is per-thread in its API), and any difference in this answer sends the
+    // threads into different branches of ggml_compute_forward_mul_mat, which deadlocks
+    // for the reason described on amx_bf16_executes().
     static std::atomic<int> state{0};
-    int s = state.load(std::memory_order_relaxed);
+    int s = state.load(std::memory_order_acquire);
+    if (s != 0) return s == 1;
+
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lock(mu);
+    s = state.load(std::memory_order_relaxed);
     if (s == 0) {
         s = amx_probe_cpu() ? 1 : -1;
-        state.store(s, std::memory_order_relaxed);
+        state.store(s, std::memory_order_release);
     }
     return s == 1;
 }
