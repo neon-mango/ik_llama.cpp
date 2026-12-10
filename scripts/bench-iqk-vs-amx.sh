@@ -23,6 +23,13 @@ REPS=${REPS:-3}
 # measure a different thing.
 RTR=${RTR:-1}
 
+# One measurement at a time on a machine. Refuse to start if another is running.
+other=$(pgrep -c -f "llama[-]bench|llama[-]server")
+if [ "${other:-0}" -gt 0 ]; then
+    echo "another measurement is running ($other), refusing to start" | tee -a "$LOG"
+    exit 1
+fi
+
 # Record the source state before measuring. Run from the repo root so this grep
 # reads the sources the binary was built from.
 grep -c "ne11 >= 8" ggml/src/ggml.c >> "$LOG"

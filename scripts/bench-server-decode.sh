@@ -17,6 +17,13 @@ THREADS=${THREADS:-1}
 TOKENS=${TOKENS:-128}
 PORT=${PORT:-8081}
 
+# One measurement at a time on a machine. Refuse to start if another is running.
+other=$(pgrep -c -f "llama[-]bench|llama[-]server")
+if [ "${other:-0}" -gt 0 ]; then
+    echo "another measurement is running ($other), refusing to start" >> "$LOG"
+    exit 1
+fi
+
 # Record the source state before measuring: a measurement patch would make the
 # numbers not citable.
 grep -cE 'AMX timer|M-histogram|amx_calls' ggml/src/ggml.c >> "$LOG"

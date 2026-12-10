@@ -24,6 +24,13 @@ REPS=${REPS:-3}
 # file as it lies. Set RTR=1 only for an F16 file.
 RTR=${RTR:-0}
 
+# One measurement at a time on a machine. Refuse to start if another is running.
+other=$(pgrep -c -f "llama[-]bench|llama[-]server")
+if [ "${other:-0}" -gt 0 ]; then
+    echo "another measurement is running ($other), refusing to start" >> "$LOG"
+    exit 1
+fi
+
 # Record the source state before measuring. If the routing condition was changed in
 # the working tree, the numbers below are not comparable with a run from HEAD.
 grep -c "ne11 >= 8" ggml/src/ggml.c >> "$LOG"
