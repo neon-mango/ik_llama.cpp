@@ -32,7 +32,9 @@ fi
 
 # Record the source state before measuring. Run from the repo root so this grep
 # reads the sources the binary was built from.
-grep -c "ne11 >= 8" ggml/src/ggml.c >> "$LOG"
+# 0 means the routing branch has no row-count threshold, which is the state the numbers below
+# were measured on.
+grep -cE 'ne11 >= [0-9]+' ggml/src/ggml.c >> "$LOG"
 echo "THREADS=$THREADS REPS=$REPS MODEL=$MODEL" >> "$LOG"
 
 run() {
