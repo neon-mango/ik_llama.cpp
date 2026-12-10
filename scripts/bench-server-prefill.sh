@@ -57,7 +57,7 @@ run_case() {
     # -rtr is boolean in the common args, unlike in llama-bench
     "$BUILD/bin/llama-server" -m "$MODEL" -np $np -t $THREADS -c $((np * (PROMPT_TOKENS + 4))) \
         --no-mmap -rtr -b $PROMPT_TOKENS -ub $PROMPT_TOKENS --host 127.0.0.1 --port $PORT \
-        > /tmp/prefill_server.log 2>&1 &
+        > /tmp/prefill_server_${np}_${mode}.log 2>&1 &
     spid=$!
     ready=0
     for i in $(seq 1 90); do
@@ -90,8 +90,14 @@ run_case() {
     fi
     # Per client, from the server's own timings, in the order of the response files.
     per_client=$(jq -r '.timings.prompt_per_second' /tmp/prefill_req_*.json | paste -sd' ')
-    awk -v np=$np -v mode=$mode -v pn=$pn -v t0=$t0 -v t1=$t1 -v pc="$per_client" \
-        'BEGIN { printf "np=%d mode=%s prompt_tokens=%d aggregate=%.1f t/s per_client=%s\n", np, mode, pn, pn/(t1-t0), pc }' >> "$LOG"
+    # The prompt length each slot actually processed, in the same order. If it is lower than
+    # PROMPT_TOKENS + 1 (the prompt plus BOS), the slot truncated the prompt, and then the
+    # per-client number describes a shorter prompt than the one that was sent.
+    per_n=$(jq -r '.timings.prompt_n' /tmp/prefill_req_*.json | paste -sd' ')
+    awk -v np=$np -v mode=$mode -v pn=$pn -v want=$((np * (PROMPT_TOKENS + 1))) -v t0=$t0 -v t1=$t1 \
+        -v pc="$per_client" -v pn_list="$per_n" \
+        'BEGIN { printf "np=%d mode=%s prompt_tokens=%d/%d aggregate=%.1f t/s per_client=%s\n", np, mode, pn, want, pn/(t1-t0), pc;
+                 if (pn != want) printf("np=%d mode=%s prompt_n per request: %s\n", np, mode, pn_list) }' >> "$LOG"
     kill $spid
     sleep 3
     rm -f /tmp/prefill_req_*.json
