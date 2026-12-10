@@ -31,7 +31,9 @@ echo "THREADS=$THREADS REPS=$REPS MODEL=$MODEL" >> "$LOG"
 run() {
     mode=$1; rtr=$2; shift 2
     if [ "$mode" = iqk ]; then export GGML_AMX_DISABLE=1; else unset GGML_AMX_DISABLE; fi
-    line=$("$BUILD/bin/llama-bench" -m "$MODEL" -t $THREADS -r $REPS -mmp 0 -rtr $rtr "$@" 2>/dev/null | tail -1)
+    # llama-bench prints a footer "build: <commit> (<n>)" after the table, so tail -1 would
+    # return the footer. Filter to the measurement row.
+    line=$("$BUILD/bin/llama-bench" -m "$MODEL" -t $THREADS -r $REPS -mmp 0 -rtr $rtr "$@" 2>/dev/null | grep -E 'pp[0-9]+|tg[0-9]+' | tail -1)
     echo "$mode rtr=$rtr $line" | tee -a "$LOG"
     unset GGML_AMX_DISABLE
 }
