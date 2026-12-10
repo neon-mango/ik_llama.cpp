@@ -33,7 +33,8 @@ fi
 
 # Record the source state before measuring. If the routing condition was changed in
 # the working tree, the numbers below are not comparable with a run from HEAD.
-grep -c "ne11 >= 8" ggml/src/ggml.c >> "$LOG"
+# 0 means the routing branch has no row-count threshold.
+grep -cE 'ne11 >= [0-9]+' ggml/src/ggml.c >> "$LOG"
 echo "RTR=$RTR THREADS=$THREADS REPS=$REPS MODEL=$MODEL" >> "$LOG"
 
 CMAKE=${CMAKE:-cmake}
@@ -51,8 +52,8 @@ for ub in $MS; do
     echo "M=$ub | IQK: $iqk" >> "$LOG"
 done
 
-# Decode: llama-bench has no --parallel, so TG always gives M = 1 and the routing
-# condition can never be satisfied. Recorded to show the memory-bound end.
+# Decode: llama-bench has no --parallel, so TG always gives M = 1, one row per call.
+# Recorded to show the memory-bound end, where the kernel has no rows to work with.
 echo "=== decode, M=1 ===" >> "$LOG"
 env -u GGML_AMX_DISABLE "$BUILD/bin/llama-bench" -m "$MODEL" -p 1 -n 128 -t $THREADS -r $REPS -mmp 0 -rtr $RTR 2>/dev/null | grep -E 'tg[0-9]+' >> "$LOG"
 GGML_AMX_DISABLE=1 "$BUILD/bin/llama-bench" -m "$MODEL" -p 1 -n 128 -t $THREADS -r $REPS -mmp 0 -rtr $RTR 2>/dev/null | grep -E 'tg[0-9]+' >> "$LOG"
