@@ -40,7 +40,10 @@ CMAKE=${CMAKE:-cmake}
 "$CMAKE" --build "$BUILD" --target llama-bench -j "$(nproc)" > /tmp/m-sweep-build.log 2>&1
 echo "build exit=$? cmake=$CMAKE" >> "$LOG"
 
-for ub in 1 2 4 8 16 32 64 128 256 512 1024 2048; do
+MS=${MS:-"1 2 4 8 16 32 64 128 256 512 1024 2048"}
+echo "MS=$MS" >> "$LOG"
+
+for ub in $MS; do
     # One full ubatch as the prompt, so every matmul call gets exactly M = ub rows.
     amx=$(env -u GGML_AMX_DISABLE "$BUILD/bin/llama-bench" -m "$MODEL" -p $ub -n 1 -t $THREADS -r $REPS -mmp 0 -rtr $RTR -b $ub -ub $ub 2>/dev/null | grep pp | tail -1)
     iqk=$(GGML_AMX_DISABLE=1 "$BUILD/bin/llama-bench" -m "$MODEL" -p $ub -n 1 -t $THREADS -r $REPS -mmp 0 -rtr $RTR -b $ub -ub $ub 2>/dev/null | grep pp | tail -1)
