@@ -56,10 +56,14 @@ run_case() {
     done
     wait $pids
     t1=$(date +%s.%N)
-    tok=$(jq -r '.completion_tokens' /tmp/decode_req_*.json | paste -sd+ | bc)
+    # ik_llama.cpp names this field tokens_predicted (upstream llama.cpp uses
+    # completion_tokens), so reading the upstream name gives null.
+    tok=$(jq -r '.tokens_predicted' /tmp/decode_req_*.json | paste -sd+ | bc)
     # date +%s.%N has a fractional part, so the subtraction goes through awk
-    awk -v np=$np -v mode=$mode -v tok=$tok -v t0=$t0 -v t1=$t1 \
-        'BEGIN { printf "np=%d mode=%s tokens=%d total=%.1f t/s\n", np, mode, tok, tok/(t1-t0) }' >> "$LOG"
+    # The token count has to be exactly np * TOKENS. If a slot stops early, the total is
+    # lower and the t/s is not comparable with the other cases.
+    awk -v np=$np -v mode=$mode -v tok=$tok -v want=$((np * TOKENS)) -v t0=$t0 -v t1=$t1 \
+        'BEGIN { printf "np=%d mode=%s tokens=%d/%d total=%.1f t/s%s\n", np, mode, tok, want, tok/(t1-t0), (tok==want ? "" : " (slots finished early)") }' >> "$LOG"
     kill $spid
     sleep 3
     rm -f /tmp/decode_req_*.json

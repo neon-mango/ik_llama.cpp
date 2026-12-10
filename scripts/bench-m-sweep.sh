@@ -36,8 +36,9 @@ fi
 grep -c "ne11 >= 8" ggml/src/ggml.c >> "$LOG"
 echo "RTR=$RTR THREADS=$THREADS REPS=$REPS MODEL=$MODEL" >> "$LOG"
 
-cmake --build "$BUILD" --target llama-bench -j "$(nproc)" > /tmp/m-sweep-build.log 2>&1
-echo "build exit=$?" >> "$LOG"
+CMAKE=${CMAKE:-cmake}
+"$CMAKE" --build "$BUILD" --target llama-bench -j "$(nproc)" > /tmp/m-sweep-build.log 2>&1
+echo "build exit=$? cmake=$CMAKE" >> "$LOG"
 
 for ub in 1 2 4 8 16 32 64 128 256 512 1024 2048; do
     # One full ubatch as the prompt, so every matmul call gets exactly M = ub rows.
