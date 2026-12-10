@@ -1,0 +1,67 @@
+#!/bin/bash
+# Decode with several active requests, measured end to end on the existing server.
+#
+# In llama-server each concurrent request is a slot, and one decode iteration
+# produces one token per active request, so the matmul receives one row per active
+# request: ne11 equals the number of active requests. Nothing in the server code is
+# changed for this measurement, only GGML_AMX_DISABLE differs between the two modes.
+#
+# Set MODEL to a GGUF path and BUILD to the cmake build directory.
+
+set -o pipefail
+
+BUILD=${BUILD:-build}
+MODEL=${MODEL:?set MODEL to a GGUF path}
+LOG=${LOG:-/tmp/server-decode.log}
+THREADS=${THREADS:-1}
+TOKENS=${TOKENS:-128}
+PORT=${PORT:-8081}
+
+# Record the source state before measuring: a measurement patch would make the
+# numbers not citable.
+grep -cE 'AMX timer|M-histogram|amx_calls' ggml/src/ggml.c >> "$LOG"
+
+run_case() {
+    np=$1; mode=$2
+    if [ "$mode" = iqk ]; then export GGML_AMX_DISABLE=1; else unset GGML_AMX_DISABLE; fi
+    # -rtr is boolean in the common args, unlike in llama-bench
+    "$BUILD/bin/llama-server" -m "$MODEL" -np $np -t $THREADS -c $((np * 160)) --no-mmap -rtr \
+        --host 127.0.0.1 --port $PORT > /tmp/decode_server.log 2>&1 &
+    spid=$!
+    ready=0
+    for i in $(seq 1 90); do
+        if ! kill -0 $spid 2>/dev/null; then break; fi
+        if curl -s -m 3 http://127.0.0.1:$PORT/health | grep -q ok; then ready=1; break; fi
+        sleep 1
+    done
+    if [ $ready = 0 ]; then
+        echo "np=$np mode=$mode: server did not start" >> "$LOG"
+        head -3 /tmp/decode_server.log >> "$LOG"
+        kill $spid 2>/dev/null
+        return
+    fi
+    t0=$(date +%s.%N)
+    pids=""
+    for i in $(seq 1 $np); do
+        curl -s -m 600 http://127.0.0.1:$PORT/completion \
+            -d "{\"prompt\": \"Hello\", \"max_tokens\": $TOKENS}" > /tmp/decode_req_$i.json &
+        pids="$pids $!"
+    done
+    wait $pids
+    t1=$(date +%s.%N)
+    tok=$(jq -r '.completion_tokens' /tmp/decode_req_*.json | paste -sd+ | bc)
+    # date +%s.%N has a fractional part, so the subtraction goes through awk
+    awk -v np=$np -v mode=$mode -v tok=$tok -v t0=$t0 -v t1=$t1 \
+        'BEGIN { printf "np=%d mode=%s tokens=%d total=%.1f t/s\n", np, mode, tok, tok/(t1-t0) }' >> "$LOG"
+    kill $spid
+    sleep 3
+    rm -f /tmp/decode_req_*.json
+}
+
+for np in 1 4 8 16 32; do
+    run_case $np iqk
+    run_case $np amx
+done
+
+echo "DONE" >> "$LOG"
+cat "$LOG"
