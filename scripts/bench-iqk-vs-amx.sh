@@ -17,6 +17,11 @@ MODEL=${MODEL:?set MODEL to a GGUF path}
 LOG=${LOG:-/tmp/iqk-vs-amx.log}
 THREADS=${THREADS:-1}
 REPS=${REPS:-3}
+# Repack on or off. For an F16 file it has to be on, because that is the only route to
+# the kernel on a machine without AMX_FP16. For a native BF16 file it must be off: the
+# tensors are already in the format the tile instruction wants, and repacking them would
+# measure a different thing.
+RTR=${RTR:-1}
 
 # Record the source state before measuring. Run from the repo root so this grep
 # reads the sources the binary was built from.
@@ -33,15 +38,17 @@ run() {
 
 # Prefill. -p 512 is the default ubatch size in a server, so this is the shape a
 # real prefill request has.
-run iqk 1 -p 512 -n 1
-run amx 1 -p 512 -n 1
-run iqk 0 -p 512 -n 1
+run iqk $RTR -p 512 -n 1
+run amx $RTR -p 512 -n 1
+# Control: the file as it lies, no repack. Only meaningful for an F16 file, where the
+# kernel cannot be reached at all.
+if [ "$RTR" != 0 ]; then run iqk 0 -p 512 -n 1; fi
 
-# Token generation. M = 1, so the kernel is not reachable by the routing condition;
-# recorded to show the memory-bound end.
-run iqk 1 -p 1 -n 1
-run amx 1 -p 1 -n 1
-run iqk 1 -p 1 -n 128
-run amx 1 -p 1 -n 128
+# Token generation. M = 1, so the kernel is not reachable by the routing condition on an
+# F16 file; recorded to show the memory-bound end.
+run iqk $RTR -p 1 -n 1
+run amx $RTR -p 1 -n 1
+run iqk $RTR -p 1 -n 128
+run amx $RTR -p 1 -n 128
 
 echo "DONE" | tee -a "$LOG"
