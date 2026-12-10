@@ -21,6 +21,7 @@ REPS=${REPS:-3}
 # Record the source state before measuring. Run from the repo root so this grep
 # reads the sources the binary was built from.
 grep -c "ne11 >= 8" ggml/src/ggml.c >> "$LOG"
+echo "THREADS=$THREADS REPS=$REPS MODEL=$MODEL" >> "$LOG"
 
 run() {
     mode=$1; rtr=$2; shift 2

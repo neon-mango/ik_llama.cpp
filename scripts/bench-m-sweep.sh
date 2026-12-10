@@ -19,18 +19,23 @@ MODEL=${MODEL:?set MODEL to a GGUF path}
 LOG=${LOG:-/tmp/m-sweep.log}
 THREADS=${THREADS:-1}
 REPS=${REPS:-3}
+# -rtr is the repack that turns F16 or BF16 tensors into the BF16_R16 tile image. On a
+# native BF16 file it must be off, otherwise the run is not the same as the one on the
+# file as it lies. Set RTR=1 only for an F16 file.
+RTR=${RTR:-0}
 
 # Record the source state before measuring. If the routing condition was changed in
 # the working tree, the numbers below are not comparable with a run from HEAD.
 grep -c "ne11 >= 8" ggml/src/ggml.c >> "$LOG"
+echo "RTR=$RTR THREADS=$THREADS REPS=$REPS MODEL=$MODEL" >> "$LOG"
 
 cmake --build "$BUILD" --target llama-bench -j "$(nproc)" > /tmp/m-sweep-build.log 2>&1
 echo "build exit=$?" >> "$LOG"
 
 for ub in 1 2 4 8 16 32 64 128 256 512 1024 2048; do
     # One full ubatch as the prompt, so every matmul call gets exactly M = ub rows.
-    amx=$(env -u GGML_AMX_DISABLE "$BUILD/bin/llama-bench" -m "$MODEL" -p $ub -n 1 -t $THREADS -r $REPS -mmp 0 -rtr 1 -b $ub -ub $ub 2>/dev/null | grep pp | tail -1)
-    iqk=$(GGML_AMX_DISABLE=1 "$BUILD/bin/llama-bench" -m "$MODEL" -p $ub -n 1 -t $THREADS -r $REPS -mmp 0 -rtr 1 -b $ub -ub $ub 2>/dev/null | grep pp | tail -1)
+    amx=$(env -u GGML_AMX_DISABLE "$BUILD/bin/llama-bench" -m "$MODEL" -p $ub -n 1 -t $THREADS -r $REPS -mmp 0 -rtr $RTR -b $ub -ub $ub 2>/dev/null | grep pp | tail -1)
+    iqk=$(GGML_AMX_DISABLE=1 "$BUILD/bin/llama-bench" -m "$MODEL" -p $ub -n 1 -t $THREADS -r $REPS -mmp 0 -rtr $RTR -b $ub -ub $ub 2>/dev/null | grep pp | tail -1)
     echo "M=$ub | AMX: $amx" >> "$LOG"
     echo "M=$ub | IQK: $iqk" >> "$LOG"
 done
@@ -38,8 +43,8 @@ done
 # Decode: llama-bench has no --parallel, so TG always gives M = 1 and the routing
 # condition can never be satisfied. Recorded to show the memory-bound end.
 echo "=== decode, M=1 ===" >> "$LOG"
-env -u GGML_AMX_DISABLE "$BUILD/bin/llama-bench" -m "$MODEL" -p 1 -n 128 -t $THREADS -r $REPS -mmp 0 -rtr 1 2>/dev/null | tail -1 >> "$LOG"
-GGML_AMX_DISABLE=1 "$BUILD/bin/llama-bench" -m "$MODEL" -p 1 -n 128 -t $THREADS -r $REPS -mmp 0 -rtr 1 2>/dev/null | tail -1 >> "$LOG"
+env -u GGML_AMX_DISABLE "$BUILD/bin/llama-bench" -m "$MODEL" -p 1 -n 128 -t $THREADS -r $REPS -mmp 0 -rtr $RTR 2>/dev/null | tail -1 >> "$LOG"
+GGML_AMX_DISABLE=1 "$BUILD/bin/llama-bench" -m "$MODEL" -p 1 -n 128 -t $THREADS -r $REPS -mmp 0 -rtr $RTR 2>/dev/null | tail -1 >> "$LOG"
 
 echo "DONE" >> "$LOG"
 cat "$LOG"
