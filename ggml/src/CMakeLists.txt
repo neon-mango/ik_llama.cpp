@@ -1330,7 +1330,7 @@ endif()
 # supports the required flags, a runtime-disabled stub otherwise
 set(GGML_SOURCES_AMX ggml-amx.cpp)
 set(GGML_HEADERS_AMX ggml-amx.h)
-if (GGML_AMX_INT8 AND NOT MSVC AND (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|i686"))
+if (GGML_AMX AND NOT MSVC AND (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|i686"))
     include(CheckCXXSourceCompiles)
     set(CMAKE_REQUIRED_FLAGS "-mamx-tile -mamx-int8 -mamx-bf16 -mavx512f -mavx512bw -mf16c -mfma")
     check_cxx_source_compiles("
@@ -1340,14 +1340,14 @@ if (GGML_AMX_INT8 AND NOT MSVC AND (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64
             _tile_dpbssd(2, 1, 3);
             _tile_dpbf16ps(4, 2, 0);
             return 0;
-        }" COMPILER_SUPPORTS_AMX_INT8)
+        }" COMPILER_SUPPORTS_AMX)
     unset(CMAKE_REQUIRED_FLAGS)
-    if (COMPILER_SUPPORTS_AMX_INT8)
+    if (COMPILER_SUPPORTS_AMX)
         set_source_files_properties(ggml-amx.cpp PROPERTIES
             COMPILE_OPTIONS "-mamx-tile;-mamx-int8;-mamx-bf16;-mavx512f;-mavx512bw;-mf16c;-mfma")
-        message(STATUS "AMX-INT8 support detected, ggml-amx.cpp will use AMX kernels")
+        message(STATUS "AMX support detected, ggml-amx.cpp will use AMX kernels")
     else()
-        message(STATUS "AMX-INT8 not supported by the compiler, ggml-amx.cpp compiled as a stub")
+        message(STATUS "AMX not supported by the compiler, ggml-amx.cpp compiled as a stub")
     endif()
 endif()
 
