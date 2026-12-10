@@ -39,9 +39,14 @@ run() {
     mode=$1; rtr=$2; shift 2
     if [ "$mode" = iqk ]; then export GGML_AMX_DISABLE=1; else unset GGML_AMX_DISABLE; fi
     # llama-bench prints a footer "build: <commit> (<n>)" after the table, so tail -1 would
-    # return the footer. Filter to the measurement row.
-    line=$("$BUILD/bin/llama-bench" -m "$MODEL" -t $THREADS -r $REPS -mmp 0 -rtr $rtr "$@" 2>/dev/null | grep -E 'pp[0-9]+|tg[0-9]+' | tail -1)
-    echo "$mode rtr=$rtr $line" | tee -a "$LOG"
+    # return the footer. Filter to the measurement rows.
+    # A call with both -p and -n produces one row per test (pp<p> and tg<n>), so all matching
+    # rows are kept, not only the last one: taking the last row would silently report tg for a
+    # prefill call.
+    rows=$("$BUILD/bin/llama-bench" -m "$MODEL" -t $THREADS -r $REPS -mmp 0 -rtr $rtr "$@" 2>/dev/null | grep -E 'pp[0-9]+|tg[0-9]+')
+    while IFS= read -r row; do
+        echo "$mode rtr=$rtr $row" | tee -a "$LOG"
+    done <<< "$rows"
     unset GGML_AMX_DISABLE
 }
 

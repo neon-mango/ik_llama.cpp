@@ -50,8 +50,8 @@ done
 # Decode: llama-bench has no --parallel, so TG always gives M = 1 and the routing
 # condition can never be satisfied. Recorded to show the memory-bound end.
 echo "=== decode, M=1 ===" >> "$LOG"
-env -u GGML_AMX_DISABLE "$BUILD/bin/llama-bench" -m "$MODEL" -p 1 -n 128 -t $THREADS -r $REPS -mmp 0 -rtr $RTR 2>/dev/null | grep -E 'tg[0-9]+' | tail -1 >> "$LOG"
-GGML_AMX_DISABLE=1 "$BUILD/bin/llama-bench" -m "$MODEL" -p 1 -n 128 -t $THREADS -r $REPS -mmp 0 -rtr $RTR 2>/dev/null | grep -E 'tg[0-9]+' | tail -1 >> "$LOG"
+env -u GGML_AMX_DISABLE "$BUILD/bin/llama-bench" -m "$MODEL" -p 1 -n 128 -t $THREADS -r $REPS -mmp 0 -rtr $RTR 2>/dev/null | grep -E 'tg[0-9]+' >> "$LOG"
+GGML_AMX_DISABLE=1 "$BUILD/bin/llama-bench" -m "$MODEL" -p 1 -n 128 -t $THREADS -r $REPS -mmp 0 -rtr $RTR 2>/dev/null | grep -E 'tg[0-9]+' >> "$LOG"
 
 echo "DONE" >> "$LOG"
 cat "$LOG"
