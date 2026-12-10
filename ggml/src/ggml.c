@@ -18015,7 +18015,7 @@ static int ggml_compute_forward_mul_mat(
     //   compute by src0 rows
 
     const bool use_amx = src1->type == GGML_TYPE_F32 &&
-        dst->type == GGML_TYPE_F32 && ne11 >= 8 && ne00 >= 32 && (ne00 % 32) == 0 &&
+        dst->type == GGML_TYPE_F32 && ne00 >= 32 && (ne00 % 32) == 0 &&
         ne12 == ne02 && ne13 == ne03 &&
         (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 ||
          type == GGML_TYPE_BF16 || type == GGML_TYPE_BF16_R16) &&
