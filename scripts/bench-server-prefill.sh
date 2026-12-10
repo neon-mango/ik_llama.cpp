@@ -20,10 +20,19 @@
 # requests, so the rows per matmul call is the ubatch size, not the prompt length of one
 # request. -b and -ub are set to the prompt length so the row count is known.
 #
+# Each request gets its own prompt. This matters: the server has a prompt cache that is
+# shared between slots, so with identical prompts a request can be answered from the cache
+# of an earlier one, and then prompt_n counts only the tokens that were not already cached.
+# In the first run of this script that happened at np=32 (the log said n_cache_tokens=513),
+# so those numbers measured a cache hit, not a prefill. With different prompts every request
+# processes its whole prompt, and prompt_n is the number of rows the matmul saw.
+#
+# The unique part is a number, so requests 1..9 and 10..32 can differ by one token in the
+# real token count. The count is read from the response instead of assumed, and the log
+# prints the per-request counts, so a difference is visible rather than silently averaged.
+#
 # Nothing in the server code is changed for this measurement, only GGML_AMX_DISABLE
 # differs between the two modes.
-#
-# Set MODEL to a GGUF path and BUILD to the cmake build directory.
 
 set -o pipefail
 
@@ -34,10 +43,13 @@ THREADS=${THREADS:-1}
 PROMPT_TOKENS=${PROMPT_TOKENS:-512}
 PORT=${PORT:-8082}
 NPS=${NPS:-"1 4 8 16 32"}
+# A whole prompt of PROMPT_TOKENS words, one word per token for this tokenizer, plus the
+# request number. At np=32 the slowest case needs more than 10 minutes of processing, so a
+# short per-request timeout would cut requests off and the wall time would then be the
+# timeout, not the work.
+REQUEST_TIMEOUT=${REQUEST_TIMEOUT:-1800}
 
-# A prompt of PROMPT_TOKENS words, one word per token for this tokenizer. The real count
-# is read from the response, so it is not assumed.
-PROMPT=$(printf 'word %.0s' $(seq 1 $PROMPT_TOKENS))
+PROMPT_BASE=$(printf 'word %.0s' $(seq 1 $((PROMPT_TOKENS - 1))))
 
 # One measurement at a time on a machine. Refuse to start if another is running.
 other=$(pgrep -c -f "llama[-]bench|llama[-]server")
@@ -54,6 +66,8 @@ echo "THREADS=$THREADS PROMPT_TOKENS=$PROMPT_TOKENS MODEL=$MODEL NPS=$NPS" >> "$
 run_case() {
     np=$1; mode=$2
     if [ "$mode" = iqk ]; then export GGML_AMX_DISABLE=1; else unset GGML_AMX_DISABLE; fi
+    DIR=/tmp/prefill_${np}_${mode}
+    mkdir -p "$DIR"
     # -rtr is boolean in the common args, unlike in llama-bench
     "$BUILD/bin/llama-server" -m "$MODEL" -np $np -t $THREADS -c $((np * (PROMPT_TOKENS + 4))) \
         --no-mmap -rtr -b $PROMPT_TOKENS -ub $PROMPT_TOKENS --host 127.0.0.1 --port $PORT \
@@ -67,40 +81,40 @@ run_case() {
     done
     if [ $ready = 0 ]; then
         echo "np=$np mode=$mode: server did not start" >> "$LOG"
-        head -3 /tmp/prefill_server.log >> "$LOG"
+        head -3 /tmp/prefill_server_${np}_${mode}.log >> "$LOG"
         kill $spid 2>/dev/null
         return
     fi
     t0=$(date +%s.%N)
     pids=""
     for i in $(seq 1 $np); do
-        curl -s -m 600 http://127.0.0.1:$PORT/completion \
-            -d "{\"prompt\": \"$PROMPT\", \"max_tokens\": 1}" > /tmp/prefill_req_$i.json &
+        curl -s -m $REQUEST_TIMEOUT http://127.0.0.1:$PORT/completion \
+            -d "{\"prompt\": \"$PROMPT_BASE $i\", \"max_tokens\": 1}" > "$DIR/req_$i.json" &
         pids="$pids $!"
     done
     wait $pids
     t1=$(date +%s.%N)
-    pn=$(jq -r '.timings.prompt_n' /tmp/prefill_req_*.json | paste -sd+ | bc)
-    if [ -z "$pn" ]; then
-        echo "np=$np mode=$mode: no prompt tokens reported" >> "$LOG"
-        kill $spid
-        sleep 3
-        rm -f /tmp/prefill_req_*.json
-        return
-    fi
-    # Per client, from the server's own timings, in the order of the response files.
-    per_client=$(jq -r '.timings.prompt_per_second' /tmp/prefill_req_*.json | paste -sd' ')
-    # The prompt length each slot actually processed, in the same order. If it is lower than
-    # PROMPT_TOKENS + 1 (the prompt plus BOS), the slot truncated the prompt, and then the
-    # per-client number describes a shorter prompt than the one that was sent.
-    per_n=$(jq -r '.timings.prompt_n' /tmp/prefill_req_*.json | paste -sd' ')
-    awk -v np=$np -v mode=$mode -v pn=$pn -v want=$((np * (PROMPT_TOKENS + 1))) -v t0=$t0 -v t1=$t1 \
+
+    # A request cut off by the timeout leaves an empty file, so it is counted separately and
+    # does not enter the aggregate. The aggregate is only readable when every request completed.
+    completed=0; cut=0; pn=0; per_client=""; per_n=""
+    for i in $(seq 1 $np); do
+        n=$(jq -r '.timings.prompt_n // empty' "$DIR/req_$i.json" 2>/dev/null)
+        if [ -z "$n" ]; then cut=$((cut + 1)); continue; fi
+        completed=$((completed + 1)); pn=$((pn + n))
+        per_client="$per_client $(jq -r '.timings.prompt_per_second' "$DIR/req_$i.json")"
+        per_n="$per_n $n"
+    done
+    awk -v np=$np -v mode=$mode -v completed=$completed -v cut=$cut -v pn=$pn -v t0=$t0 -v t1=$t1 \
         -v pc="$per_client" -v pn_list="$per_n" \
-        'BEGIN { printf "np=%d mode=%s prompt_tokens=%d/%d aggregate=%.1f t/s per_client=%s\n", np, mode, pn, want, pn/(t1-t0), pc;
-                 if (pn != want) printf("np=%d mode=%s prompt_n per request: %s\n", np, mode, pn_list) }' >> "$LOG"
+        'BEGIN {
+            printf "np=%d mode=%s prompt_tokens=%d aggregate=%.1f t/s\n", np, mode, pn, pn/(t1-t0);
+            printf("np=%d mode=%s completed=%d/%d per_client=%s\n", np, mode, completed, np, pc);
+            printf("np=%d mode=%s prompt_n=%s\n", np, mode, pn_list);
+        }' >> "$LOG"
     kill $spid
     sleep 3
-    rm -f /tmp/prefill_req_*.json
+    rm -rf "$DIR"
 }
 
 for np in $NPS; do
