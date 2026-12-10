@@ -26,6 +26,14 @@ RUNS=${RUNS:-20}
 SECONDS_PER_RUN=${SECONDS_PER_RUN:-120}
 THREADS=${THREADS:-2}
 
+# -rtr is needed: without it an F16 file keeps its F16 tensors, the branch in
+# ggml_compute_forward_mul_mat never asks for the probe, and there is nothing to race.
+# -rtr takes a value in llama-bench, unlike in the server args.
+# The shape is the one the hang was first observed on: -p 64 -n 1.
+RTR=${RTR:-1}
+PREFILL=${PREFILL:-64}
+DECODE=${DECODE:-1}
+
 # One measurement at a time on a machine. Refuse to start if another is running.
 other=$(pgrep -c -f "llama[-]bench|llama[-]server")
 if [ "${other:-0}" -gt 0 ]; then
@@ -33,14 +41,14 @@ if [ "${other:-0}" -gt 0 ]; then
     exit 1
 fi
 
-echo "BUILD=$BUILD MODEL=$MODEL RUNS=$RUNS THREADS=$THREADS" >> "$LOG"
+echo "BUILD=$BUILD MODEL=$MODEL RUNS=$RUNS THREADS=$THREADS RTR=$RTR PREFILL=$PREFILL DECODE=$DECODE" >> "$LOG"
 # Record which version of the cache this source has, so the log says what was tested.
 echo "one-shot cache: $(grep -cE 'atomic<int> cached' ggml/src/ggml-amx.cpp)" >> "$LOG"
 
 hung=0
 for i in $(seq 1 $RUNS); do
-    timeout $SECONDS_PER_RUN "$BUILD/bin/llama-bench" -m "$MODEL" -p 1 -n 16 -t $THREADS -r 1 -mmp 0 \
-        > /dev/null 2>&1
+    timeout $SECONDS_PER_RUN "$BUILD/bin/llama-bench" -m "$MODEL" -p $PREFILL -n $DECODE -t $THREADS \
+        -r 1 -mmp 0 -rtr $RTR > /dev/null 2>&1
     code=$?
     if [ $code = 124 ]; then hung=$((hung + 1)); fi
     echo "run $i exit=$code" >> "$LOG"
